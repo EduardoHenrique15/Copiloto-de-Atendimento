@@ -29,7 +29,11 @@ Responda só com JSON:
 
 
 def build_messages(
-    complaint: str, category: str | None, order: dict, policies: list[PolicyChunk]
+    complaint: str,
+    category: str | None,
+    order: dict,
+    policies: list[PolicyChunk],
+    system: str = SYSTEM,
 ) -> list[dict[str, str]]:
     context = "\n\n".join(
         f'<politica id="{p.id}" acoes="{", ".join(p.actions)}">\n'
@@ -42,4 +46,4 @@ def build_messages(
         f"Dados do pedido: {json.dumps(order, ensure_ascii=False)}\n\n"
         f"<comentario>\n{complaint}\n</comentario>"
     )
-    return [{"role": "system", "content": SYSTEM}, {"role": "user", "content": user}]
+    return [{"role": "system", "content": system}, {"role": "user", "content": user}]

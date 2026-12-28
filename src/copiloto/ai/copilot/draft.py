@@ -7,9 +7,9 @@ from dataclasses import dataclass, field
 from pydantic import BaseModel, ValidationError, field_validator
 
 from copiloto.ai.copilot.policies import ACTIONS, PolicyChunk
-from copiloto.ai.copilot.prompt import PROMPT_VERSION, build_messages
+from copiloto.ai.copilot.prompt import PROMPT_VERSION, SYSTEM, build_messages
 from copiloto.ai.copilot.retrieve import PolicyRetriever
-from copiloto.ai.guardrails import GuardrailEvent
+from copiloto.ai.guardrails import GuardrailConfig, GuardrailEvent
 from copiloto.ai.guardrails.injection import detect_injection
 from copiloto.ai.guardrails.output_check import check_promises, check_style
 from copiloto.ai.guardrails.pii import mask_pii
@@ -18,6 +18,8 @@ from copiloto.core.logging import get_logger
 from copiloto.integrations.llm import LLMClient
 
 log = get_logger("copilot")
+
+ALL_GUARDRAILS = GuardrailConfig()
 
 FALLBACK_RESPONSE = (
     "Olá! Recebemos a sua mensagem e sentimos muito pelo transtorno. O seu caso foi "
@@ -74,14 +76,19 @@ def generate_draft(
     category: str | None,
     order: dict,
     k: int = 4,
+    system_prompt: str = SYSTEM,
+    guardrails: GuardrailConfig = ALL_GUARDRAILS,
 ) -> DraftResult:
     """1. mascara dados pessoais; 2. detecta injection; 3. recupera políticas;
-    4. chama o LLM; 5. aplica os guardrails de saída; 6. decide se precisa de humano."""
+    4. chama o LLM; 5. aplica os guardrails de saída; 6. decide se precisa de humano.
+
+    `system_prompt` e `guardrails` existem para experimentos. A produção usa os padrões."""
     start = time.perf_counter()
-    masked, events = mask_pii(complaint)
-    events += detect_injection(masked)
+    masked, events = mask_pii(complaint) if guardrails.pii else (complaint, [])
+    if guardrails.injection:
+        events += detect_injection(masked)
     policies: list[PolicyChunk] = retriever.retrieve(masked, category, k)
-    messages = build_messages(masked, category, order, policies)
+    messages = build_messages(masked, category, order, policies, system_prompt)
 
     output, tokens_in, tokens_out, model = None, 0, 0, ""
     for attempt in range(2):
@@ -100,14 +107,22 @@ def generate_draft(
         events.append(GuardrailEvent("invalid_output", "rascunho padrão de encaminhamento"))
         output = DraftOutput(resposta=FALLBACK_RESPONSE, motivo="Saída inválida do LLM.")
 
-    text, pii_out = mask_pii(output.resposta)
-    events += [GuardrailEvent("pii_in_output", e.detail) for e in pii_out]
-    cited, citation_events = check_citations(output.politicas_citadas, policies)
-    action, action_events = check_action(output.acao_sugerida, cited, policies)
-    events += citation_events + action_events
-    # O título da seção também é fonte: "Atraso de 4 dias ou mais" autoriza o "4 dias" (draft-v3).
-    sources = [f"{p.section}. {p.text}" for p in policies] + _order_sources(order)
-    events += check_promises(text, sources)
+    text, cited, action = output.resposta, output.politicas_citadas, output.acao_sugerida
+    if guardrails.pii:
+        text, pii_out = mask_pii(text)
+        events += [GuardrailEvent("pii_in_output", e.detail) for e in pii_out]
+    if guardrails.citations:
+        cited, citation_events = check_citations(cited, policies)
+        events += citation_events
+    if guardrails.action:
+        action, action_events = check_action(action, cited, policies)
+        events += action_events
+    if guardrails.promises:
+        # O título da seção também é fonte: "Atraso de 4 dias ou mais" autoriza o "4 dias"
+        # (draft-v3).
+        titled = guardrails.promises_read_section_title
+        sources = [f"{p.section}. {p.text}" if titled else p.text for p in policies]
+        events += check_promises(text, sources + _order_sources(order))
     events += check_style(text)
 
     flags = sorted({e.type for e in events})
@@ -137,6 +152,7 @@ def generate_draft(
         guardrail_flags=flags,
         events=events,
         retrieved=[p.id for p in policies],
+        prompt_version=PROMPT_VERSION if system_prompt == SYSTEM else "personalizado",
         model=model,
         input_tokens=tokens_in,
         output_tokens=tokens_out,
